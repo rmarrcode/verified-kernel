@@ -119,6 +119,14 @@ def dump_plans(plans: List[Plan], path: str, acc: Dict[str, dict]) -> None:
         os.fsync(f.fileno())
 
 
+def _need(detail: str) -> float:
+    """The required tolerance `eval_one` reported, or infinity if it did not."""
+    for tok in detail.split():
+        if tok.startswith("need="):
+            return float(tok[5:])
+    return float("inf")
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--level", type=int, default=1, help="KernelBench level")
@@ -200,7 +208,7 @@ def main() -> None:
                 print(f"  SKIP  {labels[p.key][:52]:52s} verified; does not fit this "
                       f"GPU at any size", flush=True)
                 continue
-            if inst.serial:
+            if inst.serial and os.environ.get("VK_RUN_SERIAL") != "1":
                 verdict[p.key] = ("serial", f"{inst.nkb} iterations over "
                                             f"{p.out_size} program(s)")
                 print(f"  SKIP  {labels[p.key][:52]:52s} verified; would run serially",
@@ -274,7 +282,17 @@ def main() -> None:
         print(f"  certified, does not fit this GPU        {len(nnofit)}")
     if unrun:
         print(f"  certified, out of memory                {len(unrun)}")
+    strict = [k for k in npass if _need(verdict[k][1]) <= E.TOL_V02]
+    print(f"  ...also within v0.2's fp32 tolerance    {len(strict)}"
+          f"   (atol=rtol={E.TOL_V02:g}; v0/v0.1 above is {E.TOL:g})")
     print("=" * 70)
+    worst = sorted(((k, _need(verdict[k][1])) for k in npass), key=lambda kv: -kv[1])
+    if worst and worst[0][1] > E.TOL_V02:
+        print(f"\nmatched at {E.TOL:g} but not at {E.TOL_V02:g} (required tolerance):")
+        for k, t in worst:
+            if t <= E.TOL_V02:
+                break
+            print(f"  {labels.get(k,k)}: {t:.2e}")
 
     if nfail:
         print("\nmismatches:")

@@ -366,10 +366,13 @@ def buffer_bound(e: I.IE, size: int, nout: int,
     if shape and len(shape) > 1:
         coords = split_pack(e, list(shape))
         if coords is not None:
-            # An axis of extent one contributes no structure to the index map (the
-            # identities fold it away), so it must be dropped from the bound chain
-            # too; it does not change the product being bounded.
-            keep = [(c, d) for c, d in zip(coords, shape) if d != 1]
+            # An axis of extent one whose coordinate the identities folded away
+            # contributes nothing to the index map, so it is dropped from the bound
+            # chain too. One whose coordinate survived -- `q / 10` on a batch of one,
+            # zero only because `q < 10` -- is still in the map, and must be bounded
+            # like any other: dropping it leaves a proof of the wrong statement.
+            keep = [(c, d) for c, d in zip(coords, shape)
+                    if d != 1 or not (c is FOLDED_ZERO or _lit(c) == 0)]
             bs = [coord_bound(c, d, nout) for c, d in keep]
             if keep and all(b is not None for b in bs):
                 return ("packs", bs, [d for _, d in keep])
@@ -1907,6 +1910,10 @@ def prepare_graph(model: nn.Module, example_args: List[Any], mode):
     settle_runtime_switches(model, example_args)
     make_explicit(model)
     gm = trace_model(model, example_args, mode)
+    # First, before anything that eliminates dead code: a `copy_` has no users, so
+    # a dead-code pass deletes it, and every later read of the state it wrote then
+    # silently reads the value from before the write.
+    copies = rewrite_copy_into_attr(gm)
     if any(op_name(n.target) == "scaled_dot_product_attention" for n in gm.graph.nodes):
         dt: Dict[fx.Node, Any] = {}
         with mode:
@@ -1916,7 +1923,6 @@ def prepare_graph(model: nn.Module, example_args: List[Any], mode):
     rewrite_neg_inf(gm)
     rewrite_softmax_matmul(gm)
     rewrite_inplace(gm)
-    copies = rewrite_copy_into_attr(gm)
     # A value nothing reads (`out = self.fc(out[:, -1])` in a model that returns
     # the state instead) must emit no stage: the chain's result is its last one.
     gm.graph.eliminate_dead_code()

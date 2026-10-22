@@ -137,6 +137,37 @@ def close_chunked(ref: torch.Tensor, got: torch.Tensor, tol: float = TOL):
     return True, worst
 
 
+#: KernelBench's tolerance for float32 since v0.2 (`get_tolerance_for_precision`,
+#: after torchbench). `TOL` above is v0/v0.1's, which this harness checks; both
+#: verdicts come out of one run through `need_tol`.
+TOL_V02 = 1e-4
+
+
+def need_tol(ref: torch.Tensor, got: torch.Tensor) -> float:
+    """The smallest `t` at which `allclose(ref, got, atol=t, rtol=t)` holds.
+
+    `allclose` tests `|ref - got| <= atol + rtol * |got|`, so with both equal to
+    `t` that is `t >= |ref - got| / (1 + |got|)` everywhere. Recording the maximum
+    lets one run answer the question at any tolerance. A NaN or infinity on either
+    side fails `allclose` at every tolerance, so it gives `inf`. Chunked, like
+    `close_chunked`, to bound the temporaries.
+    """
+    r, g = ref.reshape(-1), got.reshape(-1)
+    worst = 0.0
+    for i in range(0, r.numel(), CHUNK):
+        a, b = r[i:i + CHUNK].double(), g[i:i + CHUNK].double()
+        nf = ~(torch.isfinite(a) & torch.isfinite(b))
+        if nf.any():
+            # `allclose` accepts an infinity only where both sides hold the same one.
+            if torch.isnan(a).any() or torch.isnan(b).any() or \
+                    not torch.equal(a[nf], b[nf]):
+                return float("inf")
+            a, b = a[~nf], b[~nf]
+        if a.numel():
+            worst = max(worst, ((a - b).abs() / (1 + b.abs())).max().item())
+    return worst
+
+
 #: With `VK_FP32_REF=1`, the reference runs at full float32 instead of PyTorch's
 #: default TF32 for convolutions and matrix products. TF32 keeps 10 mantissa bits,
 #: so on a deep network the reference is the less accurate of the two things being
@@ -145,12 +176,35 @@ def close_chunked(ref: torch.Tensor, got: torch.Tensor, tol: float = TOL):
 FP32_REF = os.environ.get("VK_FP32_REF", "") == "1"
 
 
+#: With `VK_F64_TRUTH=1`, trial 0 also runs a float64 copy of the reference and
+#: reports how far each side is from it -- for telling a kernel defect from a
+#: reference that is itself the less accurate side. Diagnostic only; the verdict
+#: is unchanged.
+F64_TRUTH = os.environ.get("VK_F64_TRUTH", "") == "1"
+
+
+def _f64_report(ref_model, inputs, ref, got) -> str:
+    import copy
+    m = copy.deepcopy(ref_model).double()
+    xs = [x.double() if isinstance(x, torch.Tensor) and x.is_floating_point() else x
+          for x in inputs]
+    truth = m(*xs)
+    del m
+    err = lambda t: (t.double() - truth).abs().max().item()
+    # `need_tol(truth, x)`: the tolerance at which x would pass if the truth were
+    # the reference. Relative where the values are large, so it reads sensibly on
+    # outputs of 1e22.
+    return (f"vs-f64: ref={err(ref):.3e} ours={err(got):.3e} "
+            f"need(ref)={need_tol(truth, ref.double()):.3e} "
+            f"need(ours)={need_tol(truth, got.double()):.3e}")
+
+
 def check(ref_model, new_model, make_inputs, trials: int = TRIALS) -> Result:
     """Run the KernelBench correctness criterion."""
     if FP32_REF:
         torch.backends.cudnn.allow_tf32 = False
         torch.backends.cuda.matmul.allow_tf32 = False
-    worst = 0.0
+    need = 0.0
     with torch.no_grad():
         for trial in range(trials):
             torch.manual_seed(1234 + trial)
@@ -162,14 +216,18 @@ def check(ref_model, new_model, make_inputs, trials: int = TRIALS) -> Result:
                               f"shape mismatch: expected {tuple(ref.shape)}, "
                               f"got {tuple(got.shape)}")
             close = torch.allclose(ref, got, atol=TOL, rtol=TOL)
+            need = max(need, need_tol(ref, got))
+            if F64_TRUTH and trial == 0:
+                print("F64 " + _f64_report(ref_model, inputs, ref, got), flush=True)
             if not close:
                 # Only now is it worth materialising the difference.
                 d = (ref - got).abs().max().item()
                 del ref, got, inputs
                 torch.cuda.empty_cache()
                 return Result(False, "n/a",
-                              f"value mismatch on trial {trial}: max |diff| = {d:.3e}",
+                              f"value mismatch on trial {trial}: max |diff| = {d:.3e} "
+                              f"need={need:.3e}",
                               max_diff=d)
             del ref, got, inputs
             torch.cuda.empty_cache()
-    return Result(True, "n/a", max_diff=None)
+    return Result(True, "n/a", detail=f"need={need:.3e}", max_diff=None)

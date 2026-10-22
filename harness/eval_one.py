@@ -93,8 +93,7 @@ def main() -> int:
 
         r = E.check(ref, new, make_inputs)
         if r.ok:
-            print(f"RESULT {key} pass max|diff|={r.max_diff:.3e}"
-                  if r.max_diff is not None else f"RESULT {key} pass")
+            print(f"RESULT {key} pass {r.detail}".rstrip())
         else:
             print(f"RESULT {key} fail {r.detail}")
     except torch.OutOfMemoryError:
