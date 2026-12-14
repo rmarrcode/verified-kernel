@@ -14,18 +14,26 @@ axiom test suite (`harness/axiom_tests.py`) checks against real Triton:
     go negative.
   * Triton 3.8 has no `tl.tanh`, so `tanh x` renders as `2*sigmoid(2x) - 1`,
     which is the exact identity.
+  * Index expressions are `Nat` in the model and machine integers in Triton.
+    Every non-literal leaf -- program id, `arange`, loop variable -- is widened
+    to `int64`, so index arithmetic is 64-bit throughout and cannot wrap at
+    2^31; literals are Python integers, which Triton widens as needed. A 32-bit
+    rendering is unsound at exactly the sizes KernelBench declares (an AvgPool
+    input of 4.3e9 elements, a pointwise convolution with 2^31 outputs).
+  * Triton silently drops a launch of 2^31 or more programs, so launches are
+    chunked and each program's id is `_base + program_id(0)` (`renderLaunch`).
 -/
 import VerifiedKernel.Emit
 
 namespace VerifiedKernel
 
 def renderPIE : PIE → String
-  | .pid a => s!"tl.program_id({a})"
-  | .arangeRows n => s!"tl.arange(0, {n})[:, None]"
-  | .arangeCols n => s!"tl.arange(0, {n})[None, :]"
-  | .arangeFlat n => s!"tl.arange(0, {n})"
+  | .pid a => s!"_pid{a}"
+  | .arangeRows n => s!"tl.arange(0, {n}).to(tl.int64)[:, None]"
+  | .arangeCols n => s!"tl.arange(0, {n}).to(tl.int64)[None, :]"
+  | .arangeFlat n => s!"tl.arange(0, {n}).to(tl.int64)"
   | .lit n => toString n
-  | .loopVar k => s!"_lv{k}"
+  | .loopVar k => s!"_lv{k}.to(tl.int64)"
   | .add a b => s!"({renderPIE a} + {renderPIE b})"
   | .mul a b => s!"({renderPIE a} * {renderPIE b})"
   -- `Nat` subtraction truncates at zero; this is the faithful rendering.
@@ -109,6 +117,26 @@ def renderPFE (tk : TileKind) (width : Nat) : PFE → String
       renderRed op (renderPFE tk width a) (match tk with | .flat => 0 | .twoD => 1)
   | .redRow op n a => renderRed op (renderPFE tk width a) 0
 
+/-! ## Launches
+
+Triton 3.8 silently skips a launch whose grid holds 2^31 or more programs -- no
+error, no write -- which `harness/axiom_tests.py` demonstrates. So a launch of `n`
+programs is issued in chunks of at most `launchChunk`, each passing the 64-bit id
+`_base` of its first program; program `p` of a chunk is `_pid0 = _base + p`. The
+chunks `[b, min(b + C, n))` for `b = 0, C, 2C, ...` partition `0 .. n-1`, so every
+id is visited exactly once and none is out of range, with no guard needed. -/
+
+def launchChunk : Nat := 1073741824
+
+/-- The launcher's call: `n` programs, in chunks. -/
+def renderLaunch (kname args : String) (n : Nat) : String :=
+  s!"    for _b in range(0, {n}, {launchChunk}):\n" ++
+  s!"        {kname}_kernel[(min({launchChunk}, {n} - _b),)](out, {args}, _b)\n"
+
+/-- Every kernel's first line: this program's id within the whole launch. -/
+def pidPrologue : String :=
+  "    _pid0 = _base + tl.program_id(0).to(tl.int64)\n"
+
 /-! ## Whole-kernel templates -/
 
 /-- A flat 1-D kernel ready to render: the shape the element-wise family (and
@@ -142,14 +170,14 @@ def FlatKernel.render (k : FlatKernel) : String :=
   let args := inArgs k.arity
   preamble ++
   "@triton.jit\n" ++
-  s!"def {k.name}_kernel(out_ptr, {inPtrs k.arity}):\n" ++
+  s!"def {k.name}_kernel(out_ptr, {inPtrs k.arity}, _base):\n" ++
+  pidPrologue ++
   s!"    _off = {off}\n" ++
   s!"    _m = {msk}\n" ++
   s!"    _v = {body}\n" ++
   s!"    tl.store(out_ptr + _off, _v, mask=_m)\n\n\n" ++
   s!"def {k.name}(out, ins):\n" ++
-  s!"    grid = ({k.nblocks},)\n" ++
-  s!"    {k.name}_kernel[grid](out, {args})\n" ++
+  renderLaunch k.name args k.nblocks ++
   "    return out\n"
 
 /-- Metadata the Python runtime needs. -/
@@ -186,7 +214,8 @@ def ReduceKernel.renderBody (k : ReduceKernel) : String :=
   let storedS := renderPFE .flat k.block (emitFE .flat 1 k.block k.stored)
   let args := inArgs k.arity
   "@triton.jit\n" ++
-  s!"def {k.name}_kernel(out_ptr, {inPtrs k.arity}):\n" ++
+  s!"def {k.name}_kernel(out_ptr, {inPtrs k.arity}, _base):\n" ++
+  pidPrologue ++
   -- The accumulator must start as a *tile*: a loop-carried value in Triton keeps
   -- one type across iterations, so seeding it with a scalar would not compile.
   -- Adding `tl.zeros` broadcasts a scalar seed to the tile width.
@@ -195,10 +224,9 @@ def ReduceKernel.renderBody (k : ReduceKernel) : String :=
   s!"    for _lv0 in range(0, {k.nkb}):\n" ++
   s!"        _acc0 = {stepS}\n" ++
   s!"    _v = {storedS}\n" ++
-  "    tl.store(out_ptr + tl.program_id(0), _v)\n\n\n" ++
+  "    tl.store(out_ptr + _pid0, _v)\n\n\n" ++
   s!"def {k.name}(out, ins):\n" ++
-  s!"    grid = ({k.nout},)\n" ++
-  s!"    {k.name}_kernel[grid](out, {args})\n" ++
+  renderLaunch k.name args k.nout ++
   "    return out\n"
 
 def ReduceKernel.render (k : ReduceKernel) : String :=

@@ -215,13 +215,70 @@ def test_lane_sum() -> None:
     agree("sum over a masked, tiled range", o, x.sum().reshape(1), tol=2e-3)
 
 
+# --------------------------------------------------------------------------
+# Index width and large grids: what `renderPIE` and `renderGrid` assume
+# --------------------------------------------------------------------------
+
+@triton.jit
+def _pid_enum(o_ptr, _base):
+    # The prologue every rendered kernel starts with.
+    _pid0 = _base + tl.program_id(0).to(tl.int64)
+    tl.store(o_ptr + _pid0, tl.load(o_ptr + _pid0) + 1)
+
+
+def test_grid() -> None:
+    print("chunked launches (renderLaunch):")
+    n = 2**31 + 5                    # past Triton's per-launch limit
+    if torch.cuda.mem_get_info()[0] < n * 1.2:
+        print("  skip  not enough device memory for 2^31 programs")
+        return
+    o = torch.zeros(n, device="cuda", dtype=torch.int8)
+    _pid_enum[(2**30, 2)](o, 0)
+    torch.cuda.synchronize()
+    report("a single launch of 2^31 programs is dropped (why launches are chunked)",
+           int(o.sum(dtype=torch.int64)) == 0)
+    C = 1073741824                   # launchChunk
+    for b in range(0, n, C):
+        _pid_enum[(min(C, n - b),)](o, b)
+    torch.cuda.synchronize()
+    report("chunks with _base + program_id(0) visit 0..n-1 exactly once",
+           bool((o == 1).all()))
+    del o
+
+
+@triton.jit
+def _wide_index4(x_ptr, o_ptr, _base, BLOCK: tl.constexpr):
+    _pid0 = _base + tl.program_id(0).to(tl.int64)
+    off = _pid0 * 1073741824 + tl.arange(0, BLOCK).to(tl.int64)
+    tl.store(o_ptr + _pid0 * BLOCK + tl.arange(0, BLOCK), tl.load(x_ptr + off))
+
+
+def test_wide_index() -> None:
+    print("64-bit index arithmetic (renderPIE int64 leaves):")
+    BLOCK = 128
+    need = 3 * 1073741824 + BLOCK      # ~12.9GB of fp32; index ~3.2e9 > 2^31
+    free, _ = torch.cuda.mem_get_info()
+    if free < need * 4 * 1.1:
+        print("  skip  not enough device memory for an index past 2^31")
+        return
+    x = torch.empty(need, device="cuda")
+    tail = torch.randn(BLOCK, device="cuda")
+    x[3 * 1073741824:] = tail
+    # Four programs; pid 3 reads at offset 3*2^30.
+    o4 = torch.zeros(4, BLOCK, device="cuda")
+    _wide_index4[(4,)](x, o4, 0, BLOCK=BLOCK)
+    ok1 = bool(torch.equal(o4[3], tail))
+    del x
+    report("an index of 3.2e9 addresses the right element", ok1)
+
+
 def main() -> int:
     if not torch.cuda.is_available():
         print("no CUDA device; cannot validate the Triton model")
         return 2
     print(f"device: {torch.cuda.get_device_name()}   triton {triton.__version__}\n")
     for t in (test_fn1, test_trunc_sub, test_divmod, test_masked_load,
-              test_broadcast, test_lane_sum):
+              test_broadcast, test_lane_sum, test_grid, test_wide_index):
         t()
         print()
     if FAILS:
