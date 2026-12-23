@@ -23,9 +23,15 @@ def conv_output_size(size, kernel, stride=1, padding=0, dilation=1):
 
     Example: size=32, kernel=3, stride=2, padding=1 -> 16.
     """
-    raise NotImplementedError
+    return ( ((padding * 2) + size) - kernel + 1) / stride
 
 
+
+def _single_conv(x_slice, weight_slice):
+    result = 0
+    for i in len(x_slice):
+        for j in len(x_slice[0]):
+            result = x_slice[i][j] * weight_slice[i][j]
 # ---------------------------------------------------------------- A2
 def conv2d_naive(x, weight, bias=None, stride=1, padding=0):
     """2-D convolution (really cross-correlation, like PyTorch) with plain loops.
@@ -34,7 +40,17 @@ def conv2d_naive(x, weight, bias=None, stride=1, padding=0):
     Returns (N, O, OH, OW). Loops over output positions are fine here;
     kernels may be non-square.
     """
-    raise NotImplementedError
+    OH = conv_output_size(H, KH, stride, padding) 
+    OW = conv_output_size(W, KW, stride, padding) 
+    result = torch.zeros(N, O, OH, OW)
+    O, C, KH, KW = weight.shape()
+    for n in N:
+        for c in C:
+            for i in OH:
+                for j in OW:
+                result[n][c][i][j] = _single_conv(x[n][c][i:i+KH], weight[n][c][j][j:KW]) + bias
+    return result    
+
 
 
 # ---------------------------------------------------------------- A3
